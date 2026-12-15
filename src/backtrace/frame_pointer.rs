@@ -50,6 +50,46 @@ unsafe fn read_ptr<T>(ptr: *const T) -> T {
     }
 }
 
+/// The program counter of the interrupted instruction, or `None` when the context carries none.
+///
+/// The frame-pointer chain only yields the return addresses of the callers, so the function
+/// that was running when the signal arrived must be taken from the context itself.
+fn interrupted_pc(ucontext: *mut libc::ucontext_t) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let pc = unsafe { (*ucontext).uc_mcontext.gregs[libc::REG_RIP as usize] as usize };
+
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    let pc = unsafe {
+        let mcontext = (*ucontext).uc_mcontext;
+        if mcontext.is_null() {
+            0
+        } else {
+            (*mcontext).__ss.__rip as usize
+        }
+    };
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    let pc = unsafe { (*ucontext).uc_mcontext.pc as usize };
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let pc = unsafe {
+        let mcontext = (*ucontext).uc_mcontext;
+        if mcontext.is_null() {
+            0
+        } else {
+            (*mcontext).__ss.__pc as usize
+        }
+    };
+
+    #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+    let pc = unsafe { (*ucontext).uc_mcontext.__gregs[libc::REG_PC] as usize };
+
+    #[cfg(all(target_arch = "loongarch64", target_os = "linux"))]
+    let pc = unsafe { (*ucontext).uc_mcontext.__pc as usize };
+
+    (pc != 0).then_some(pc)
+}
+
 pub struct Trace {}
 impl super::Trace for Trace {
     type Frame = Frame;
@@ -92,6 +132,12 @@ impl super::Trace for Trace {
 
         #[cfg(all(target_arch = "loongarch64", target_os = "linux"))]
         let frame_pointer = unsafe { (*ucontext).uc_mcontext.__gregs[22] as usize };
+
+        if let Some(ip) = interrupted_pc(ucontext) {
+            if !cb(&Frame { ip }) {
+                return;
+            }
+        }
 
         let mut frame_pointer = frame_pointer as *mut FramePointerLayout;
 
@@ -146,6 +192,24 @@ mod tests {
         fn default() -> Self {
             AlignToSixtyFour([0; 64])
         }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn test_trace_reports_interrupted_pc_first() {
+        let mut ucontext: libc::ucontext_t = unsafe { std::mem::zeroed() };
+        ucontext.uc_mcontext.gregs[libc::REG_RIP as usize] = 0x1234;
+        // A null frame pointer fails validation, so only the interrupted pc is reported.
+        ucontext.uc_mcontext.gregs[libc::REG_RBP as usize] = 0;
+        let mut ips = Vec::new();
+        <Trace as crate::backtrace::Trace>::trace(
+            &mut ucontext as *mut libc::ucontext_t as *mut libc::c_void,
+            |frame| {
+                ips.push(frame.ip);
+                true
+            },
+        );
+        assert_eq!(ips, vec![0x1234]);
     }
 
     #[test]
